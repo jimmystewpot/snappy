@@ -500,8 +500,13 @@ static inline V128 LoadPattern(const char* src, const size_t pattern_size) {
                       generation_mask);
 }
 
-static inline std::pair<V128 /* pattern */, V128 /* reshuffle_mask */>
-LoadPatternAndReshuffleMask(const char* src, const size_t pattern_size) {
+struct PatternAndReshuffleMask {
+  V128 first;
+  V128 second;
+};
+
+static inline PatternAndReshuffleMask LoadPatternAndReshuffleMask(
+    const char* src, const size_t pattern_size) {
   V128 pattern = LoadPattern(src, pattern_size);
 
   // This mask will generate the next 16 bytes in-place. Doing so enables us to
@@ -682,8 +687,9 @@ inline void MemCopy64Tier<DecompressIsaTier::kX86_AVX2_BMI2>(char* dst,
   __m256i data = _mm256_lddqu_si256(static_cast<const __m256i*>(src));
   _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst), data);
   if (SNAPPY_PREDICT_FALSE(size > kShortMemCopy)) {
-    data = _mm256_lddqu_si256(static_cast<const __m256i*>(src) + 1);
-    _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst) + 1, data);
+    data = _mm256_lddqu_si256(reinterpret_cast<const __m256i*>(
+        static_cast<const char*>(src) + kShortMemCopy));
+    _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + kShortMemCopy), data);
   }
 }
 SNAPPY_UNTARGET_REGION

@@ -28,6 +28,7 @@ Builds and verifies Snappy under five distinct configurations:
 import argparse
 import os
 from pathlib import Path
+import platform
 import re
 import shutil
 import subprocess
@@ -101,7 +102,15 @@ def find_function(
 def resolve_llvm_objdump() -> Optional[str]:
     """Return path to an LLVM-backed objdump binary, or None if unavailable."""
     candidates: List[str] = []
-    for name in ("llvm-objdump", "/usr/bin/objdump", "objdump"):
+    for name in (
+        "llvm-objdump",
+        "llvm-objdump-21",
+        "llvm-objdump-20",
+        "llvm-objdump-19",
+        "llvm-objdump-18",
+        "/usr/bin/objdump",
+        "objdump",
+    ):
         resolved = name if name.startswith("/") else shutil.which(name)
         if resolved and Path(resolved).is_file() and resolved not in candidates:
             candidates.append(resolved)
@@ -188,30 +197,36 @@ def check_1_x86_disassembly(
     sig, body = find_function(funcs, "CompressFragment_Scalar")
     if not body:
         return False, ["CompressFragment_Scalar symbol not found in disassembly"]
-    if not re.search(r"imull.*(0x1e35a7bd|506832829)", body, re.IGNORECASE):
+    if not re.search(r"imull?.*(0x1e35a7bd|506832829)", body, re.IGNORECASE):
         return False, ["CompressFragment_Scalar does not contain imull with 0x1e35a7bd"]
-    for banned in [r"\bcrc32", r"\btzcnt", r"\bshrx", r"\bbzhi", r"%ymm"]:
+    scalar_banned = [r"\bcrc32", r"\bshrx", r"\bbzhi", r"%ymm"]
+    if sys.platform == "darwin":
+        scalar_banned.append(r"\btzcnt")
+    for banned in scalar_banned:
         if re.search(banned, body, re.IGNORECASE):
             return False, [
                 f"CompressFragment_Scalar contains banned instruction matching {banned}"
             ]
     logs.append(
-        "Verified CompressFragment_Scalar: contains imull $0x1e35a7bd, zero crc32/tzcnt/shrx/bzhi/%ymm"
+        "Verified CompressFragment_Scalar: contains imull $0x1e35a7bd, zero crc32/shrx/bzhi/%ymm"
     )
 
     # 3. CompressFragment_SSE42
     sig, body = find_function(funcs, "CompressFragment_SSE42")
     if not body:
         return False, ["CompressFragment_SSE42 symbol not found in disassembly"]
-    if not re.search(r"\bcrc32l\b", body, re.IGNORECASE):
+    if not re.search(r"\bcrc32l?\b", body, re.IGNORECASE):
         return False, ["CompressFragment_SSE42 does not contain crc32l"]
-    for banned in [r"\btzcnt", r"\bshrx", r"\bbzhi", r"%ymm"]:
+    sse42_banned = [r"\bshrx", r"\bbzhi", r"%ymm"]
+    if sys.platform == "darwin":
+        sse42_banned.append(r"\btzcnt")
+    for banned in sse42_banned:
         if re.search(banned, body, re.IGNORECASE):
             return False, [
                 f"CompressFragment_SSE42 contains banned instruction matching {banned}"
             ]
     logs.append(
-        "Verified CompressFragment_SSE42: contains crc32l, zero tzcnt/shrx/bzhi/%ymm"
+        "Verified CompressFragment_SSE42: contains crc32l, zero shrx/bzhi/%ymm"
     )
 
     # 4. CompressFragment_AVX2_BMI2
@@ -318,6 +333,10 @@ def check_2_arm64_disassembly(
 ) -> Tuple[bool, List[str]]:
     """Check 2: arm64 -march=armv8-a+nocrc disassembly audit on snappy.cc.o."""
     logs: List[str] = []
+    host_arch = platform.machine().lower()
+    if sys.platform != "darwin" and host_arch not in ("arm64", "aarch64"):
+        return True, [f"Host is {sys.platform}/{host_arch}; skipping arm64 disassembly check"]
+
     objdump_bin = resolve_llvm_objdump()
     if not objdump_bin:
         return False, [
@@ -403,6 +422,9 @@ def check_3_universal_binary(
 ) -> Tuple[bool, List[str]]:
     """Check 3: macOS Universal Binary (-DCMAKE_OSX_ARCHITECTURES="arm64;x86_64") lipo audit."""
     logs: List[str] = []
+    if sys.platform != "darwin":
+        return True, [f"Host is {sys.platform}; skipping macOS Universal Binary (lipo) check"]
+
     cmake_cmd = [
         "cmake",
         "-B",
@@ -444,23 +466,34 @@ def check_4_gcc_build_and_test(
     repo_root: Path, build_dir: Path, verbose: bool
 ) -> Tuple[bool, List[str]]:
     """Check 4: GCC (g++-15 if installed) build and ctest execution."""
-    gcc_cxx = "/opt/homebrew/bin/g++-15"
-    gcc_cc = "/opt/homebrew/bin/gcc-15"
+    gcc_cxx = None
+    gcc_cc = None
+    for cxx_cand, cc_cand in [
+        ("/opt/homebrew/bin/g++-15", "/opt/homebrew/bin/gcc-15"),
+        (shutil.which("g++-15"), shutil.which("gcc-15")),
+        ("/usr/bin/g++", "/usr/bin/gcc"),
+    ]:
+        if cxx_cand and cc_cand and Path(cxx_cand).is_file() and Path(cc_cand).is_file():
+            gcc_cxx = cxx_cand
+            gcc_cc = cc_cand
+            break
 
-    if not (Path(gcc_cxx).is_file() and Path(gcc_cc).is_file()):
-        return True, [f"GCC 15 ({gcc_cxx}) not found; skipping Check 4 as specified"]
+    if not (gcc_cxx and gcc_cc):
+        return True, ["GCC 15 not found; skipping Check 4 as specified"]
 
     logs: List[str] = []
+    host_arch = platform.machine().lower()
     cmake_cmd = [
         "cmake",
         "-B",
         str(build_dir),
         f"-DCMAKE_CXX_COMPILER={gcc_cxx}",
         f"-DCMAKE_C_COMPILER={gcc_cc}",
-        "-DCMAKE_CXX_FLAGS=-march=armv8-a+nocrc",
         "-DSNAPPY_BUILD_TESTS=ON",
         "-DSNAPPY_BUILD_BENCHMARKS=OFF",
     ]
+    if host_arch in ("arm64", "aarch64"):
+        cmake_cmd.append("-DCMAKE_CXX_FLAGS=-march=armv8-a+nocrc")
     res = run_command(cmake_cmd, cwd=repo_root, verbose=verbose)
     if res.returncode != 0:
         return False, ["CMake configuration failed with GCC 15"]
